@@ -31,7 +31,8 @@ interface Case {
   path: string;
   query: Record<string, string>;
   body?: unknown;
-  response: unknown;
+  status?: number;
+  response?: unknown;
 }
 interface ErrorCase {
   status: number;
@@ -97,7 +98,7 @@ function invoke(api: NextApiClient, call: string, args: unknown[]): Promise<unkn
 
 for (const c of contract.cases) {
   test(`contrato: ${c.id}`, async () => {
-    const { seen, fetchImpl } = fake(json(c.response));
+    const { seen, fetchImpl } = fake(c.status === 204 ? () => new Response(null, { status: 204 }) : json(c.response));
     const result = await invoke(client(fetchImpl), c.call ?? c.id, c.args);
     assert.equal(seen.length, 1);
     const { url, init } = seen[0];

@@ -12,4 +12,5 @@ export { EmpresasResource } from './resources/empresas.js';
 export { CnaesResource, EstadosResource, MunicipiosResource } from './resources/localidades.js';
 export { MercadoResource } from './resources/mercado.js';
 export { CreditosResource } from './resources/creditos.js';
+export { MonitoramentosResource } from './resources/monitoramentos.js';
 export { normalizeCnpj, normalizeCep } from './utils.js';

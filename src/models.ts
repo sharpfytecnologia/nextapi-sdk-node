@@ -378,6 +378,44 @@ export interface MercadoMunicipioResponse {
   avisos?: string[] | null;
 }
 
+export interface MonitoramentoEventoResponse {
+  id?: string;
+  tipo?: string | null;
+  cnpj?: string | null;
+  fonte?: string | null;
+  referencia?: string;
+  observadoEm?: string;
+  versao?: number;
+  dados?: unknown;
+}
+
+export interface MonitoramentoEventosResponse {
+  items?: MonitoramentoEventoResponse[] | null;
+  proximoCursor?: string | null;
+  temMais?: boolean;
+}
+
+export interface MonitoramentoInscricaoResponse {
+  inscritos?: string[] | null;
+  atualizados?: string[] | null;
+  invalidos?: string[] | null;
+  naoEncontrados?: string[] | null;
+  totalNaCarteira?: number;
+  limiteDaCarteira?: number;
+  creditosPorCnpj?: number;
+  creditosDebitados?: number;
+  creditosEstimados?: number | null;
+}
+
+export interface MonitoramentoItemResponse {
+  cnpj?: string | null;
+  eventos?: string[] | null;
+  cadencia?: string | null;
+  canais?: string[] | null;
+  monitoradoDesde?: string;
+  linhaDeBase?: string | null;
+}
+
 export interface MunicipioDetalhadoResponse {
   id?: number;
   descricao?: string | null;

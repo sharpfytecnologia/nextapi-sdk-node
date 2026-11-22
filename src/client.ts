@@ -20,14 +20,15 @@ import { EmpresasResource } from './resources/empresas.js';
 import { LocalidadesResources, CnaesResource, EstadosResource, MunicipiosResource } from './resources/localidades.js';
 import { MercadoResource } from './resources/mercado.js';
 import { CreditosResource } from './resources/creditos.js';
+import { MonitoramentosResource } from './resources/monitoramentos.js';
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.3.0';
 const DEFAULT_BASE_URL = 'https://api.nextapi.com.br';
 const RETRYABLE = new Set([429, 502, 503, 504]);
 
 /** @internal */
 export interface Call {
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'DELETE';
   path: string;
   body?: unknown;
   signal?: AbortSignal;
@@ -52,6 +53,7 @@ export class NextApiClient {
   readonly municipios: MunicipiosResource;
   readonly mercado: MercadoResource;
   readonly creditos: CreditosResource;
+  readonly monitoramentos: MonitoramentosResource;
 
   /** `sandbox` para chaves `nxa_test_`, `production` para as demais. O endereço é o mesmo: a API decide pela chave. */
   readonly environment: 'sandbox' | 'production';
@@ -100,6 +102,7 @@ export class NextApiClient {
     this.municipios = localidades.municipios;
     this.mercado = new MercadoResource(this);
     this.creditos = new CreditosResource(this);
+    this.monitoramentos = new MonitoramentosResource(this);
   }
 
   static #checkBaseUrl(raw: string): string {
@@ -206,9 +209,11 @@ async function toError(response: Response, wait: number | undefined): Promise<Ne
       return new NextApiAuthenticationError(init);
     case ErrorCodes.MissingCredits:
     case ErrorCodes.LiveSearchMissingCredits:
+    case ErrorCodes.MonitoringInsufficientCredits:
       return new NextApiInsufficientCreditsError(init);
     case ErrorCodes.RequiresPaidPlan:
     case ErrorCodes.LiveSearchNotAllowed:
+    case ErrorCodes.MonitoringFreePlanLimit:
       return new NextApiPaidPlanRequiredError(init);
   }
   if (response.status === 401 || response.status === 403) return new NextApiAuthenticationError(init);

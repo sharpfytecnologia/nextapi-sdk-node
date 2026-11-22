@@ -94,3 +94,25 @@ export interface MercadoIndicadorParams extends RequestOptions {
   /** Último período, `AAAAMM`. */
   fim?: string;
 }
+
+export interface IncluirMonitoramentoParams extends RequestOptions {
+  /** Tipos de evento (`cadastro.alterado`, `socios.alterado`). Ausente: todos os disponíveis. */
+  eventos?: string[];
+  /** `mensal` (padrão). */
+  cadencia?: string;
+  /** Avisos além do polling: `email` e/ou `webhook`. Ausente: nenhum. */
+  canais?: string[];
+}
+
+export interface ListarMonitoramentosParams extends PageParams, RequestOptions {}
+
+export interface ListarEventosMonitoramentoParams extends RequestOptions {
+  /** `proximoCursor` da página anterior. Guarde-o para continuar de onde parou. */
+  cursor?: string;
+  /** Tipos de evento separados por vírgula (ex.: `cadastro.alterado,socios.alterado`). */
+  tipo?: string;
+  /** Só eventos observados a partir deste instante (ISO 8601, UTC). */
+  desde?: string;
+  /** Eventos por página (padrão e máximo 100). */
+  limite?: number;
+}
