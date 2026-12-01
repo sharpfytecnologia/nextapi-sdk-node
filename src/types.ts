@@ -116,3 +116,67 @@ export interface ListarEventosMonitoramentoParams extends RequestOptions {
   /** Eventos por página (padrão e máximo 100). */
   limite?: number;
 }
+
+/** Opções comuns da criação de lote assíncrono. */
+export interface CriarLoteParams extends RequestOptions {
+  /** Texto livre seu (até 100 caracteres), devolvido no job e nos webhooks: o id do pedido, da planilha... */
+  referencia?: string;
+  /**
+   * Roda até onde o saldo der, em vez de recusar o lote (402, erro 1031) quando o saldo não cobre a estimativa.
+   * Se o saldo acabar no meio, o job pausa (`pausado_saldo`) e retoma sozinho quando houver crédito.
+   */
+  permitirParcial?: boolean;
+  /**
+   * Idempotency-Key: repetir a criação com a mesma chave em 24 horas devolve o mesmo job, sem cobrar de novo. Com ela
+   * (ou com `gerarIdempotencyKey`), o SDK também repete a criação sozinho em falha transitória; sem ela, nunca.
+   */
+  idempotencyKey?: string;
+  /** Gera uma Idempotency-Key nova (UUID) para esta chamada, usada em todas as tentativas. */
+  gerarIdempotencyKey?: boolean;
+}
+
+export interface CriarLoteTempoRealParams extends CriarLoteParams {
+  /** Dado local mais novo que isso (0 a 45 dias) sai da base, a 1 crédito; o resto vai em tempo real. Padrão 0. */
+  toleranceDays?: number;
+}
+
+/** CSV de uma coluna (cabeçalho opcional), até 5 MB. */
+export type ArquivoCsv = Blob | Uint8Array | ArrayBuffer | string;
+
+export interface ListarJobsParams extends RequestOptions {
+  /** `recebido`, `processando`, `pausado_saldo`, `pausado_bloqueio`, `concluido`, `concluido_parcial`, `falhou`, `cancelado`. */
+  estado?: string;
+  /** `cnpj.consulta` ou `cnpj.tempo_real`. */
+  tipo?: string;
+  /** `proximoCursor` da página anterior. */
+  cursor?: string;
+  /** Jobs por página (padrão 20, máximo 100). */
+  limite?: number;
+}
+
+export interface ListarItensJobParams extends RequestOptions {
+  /** `proximoCursor` da página anterior. */
+  cursor?: string;
+  /** `pendente`, `processando`, `ok`, `nao_encontrado`, `invalido`, `erro`, `nao_processado`. */
+  situacao?: string;
+  /** Itens por página (padrão 100, máximo 500). */
+  limite?: number;
+}
+
+export type IterarItensJobParams = Omit<ListarItensJobParams, 'cursor'>;
+
+export interface BaixarResultadoParams extends RequestOptions {
+  /** `jsonl` (padrão: um item por linha, no formato de `listarItens`) ou `csv`. */
+  formato?: 'jsonl' | 'csv';
+}
+
+export interface AguardarJobParams extends RequestOptions {
+  /** Espera antes da primeira consulta e base do backoff, em ms. Padrão 2 000. */
+  intervaloMs?: number;
+  /** Teto da espera entre consultas, em ms. Padrão 30 000. */
+  intervaloMaximoMs?: number;
+  /** Desiste depois disso, em ms, com `NextApiTimeoutError` (o job continua na API). Padrão 30 minutos. */
+  timeoutMs?: number;
+  /** Chamada a cada consulta, com o job atualizado (para mostrar progresso). */
+  aoAtualizar?: (job: import('./models.js').JobResponse) => void;
+}

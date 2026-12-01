@@ -78,10 +78,74 @@ export function backoffMs(attempt: number): number {
   return base / 2 + Math.random() * (base / 2);
 }
 
-/** `Retry-After` em segundos ou data HTTP; limitado a 60 s. */
+/** Maior espera de `Retry-After` que o SDK aceita para repetir sozinho. Acima disso, o erro sobe para quem chamou. */
+export const MAX_RETRY_AFTER_MS = 60_000;
+
+/** `Retry-After` em segundos ou data HTTP, sem teto (quem decide se repete é o cliente). */
 export function retryAfterMs(header: string | null): number | undefined {
   if (!header) return undefined;
   const seconds = Number(header);
   const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
-  return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 60_000) : undefined;
+  return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+/** Limites de requisição informados pela API nos cabeçalhos `X-RateLimit-*` de cada resposta. */
+export interface RateLimitInfo {
+  /** Chamadas por minuto em vigor (`X-RateLimit-Limit`). */
+  limit: number;
+  /** Quantas ainda cabem na janela de 60 s, já descontada a resposta que trouxe a informação. */
+  remaining: number;
+  /** Segundos até abrir a próxima vaga; 0 enquanto ainda há vaga. */
+  reset: number;
+  /** Só no sandbox: teto de chamadas por dia (horário de Brasília). */
+  limitDay?: number;
+  /** Só no sandbox: quantas chamadas ainda cabem hoje. */
+  remainingDay?: number;
+}
+
+function headerInt(headers: Headers, name: string): number | undefined {
+  const raw = headers.get(name);
+  if (raw === null || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** Lê os cabeçalhos `X-RateLimit-*`. Sem `X-RateLimit-Limit` (resposta não autenticada), `undefined`. */
+export function parseRateLimit(headers: Headers): RateLimitInfo | undefined {
+  const limit = headerInt(headers, 'x-ratelimit-limit');
+  if (limit === undefined) return undefined;
+  const info: RateLimitInfo = {
+    limit,
+    remaining: headerInt(headers, 'x-ratelimit-remaining') ?? 0,
+    reset: headerInt(headers, 'x-ratelimit-reset') ?? 0,
+  };
+  const limitDay = headerInt(headers, 'x-ratelimit-limit-day');
+  const remainingDay = headerInt(headers, 'x-ratelimit-remaining-day');
+  if (limitDay !== undefined) info.limitDay = limitDay;
+  if (remainingDay !== undefined) info.remainingDay = remainingDay;
+  return info;
+}
+
+const JOB_ID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Id de job: um UUID, que vai em minúsculas no caminho. */
+export function jobId(id: string): string {
+  const value = String(id ?? '').trim();
+  if (!JOB_ID.test(value)) invalid(`Id de job inválido: "${id}". Use o id devolvido na criação (UUID).`);
+  return value.toLowerCase();
+}
+
+/** Maior lote assíncrono aceito pela API (base local). O de tempo real é menor e a API informa o limite (413). */
+export const MAX_ASYNC_BATCH = 10_000;
+
+/** Lote assíncrono: a lista vai como veio; CNPJ ruim vira item `invalido` na API, sem derrubar o job. */
+export function asyncBatch(cnpjs: readonly string[]): string[] {
+  if (!Array.isArray(cnpjs) || cnpjs.length === 0) invalid('Informe ao menos um CNPJ.');
+  if (cnpjs.length > MAX_ASYNC_BATCH) invalid(`O lote assíncrono aceita até ${MAX_ASYNC_BATCH} CNPJs; vieram ${cnpjs.length}.`);
+  return cnpjs.map((c) => String(c));
+}
+
+/** Idempotency-Key nova (UUID v4), para repetir a criação de um lote sem risco de criar outro. */
+export function novaIdempotencyKey(): string {
+  return globalThis.crypto.randomUUID();
 }

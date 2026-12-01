@@ -93,6 +93,19 @@ export interface CnpjItemResponsePartner {
   paisOrigem?: string | null;
 }
 
+export interface CnpjLoteRequest {
+  cnpjs?: string[] | null;
+  referencia?: string | null;
+  permitirParcial?: boolean;
+}
+
+export interface CnpjLoteTempoRealRequest {
+  cnpjs?: string[] | null;
+  referencia?: string | null;
+  permitirParcial?: boolean;
+  toleranceDays?: number | null;
+}
+
 export interface CnpjRelacionamentoAlvo {
   cnpj?: string | null;
   cnpjRaiz?: string | null;
@@ -270,6 +283,75 @@ export interface IErrorCodeModel {
   status?: string | null;
   code?: number;
   message?: string | null;
+}
+
+export interface JobContagensResponse {
+  total?: number;
+  repetidos?: number;
+  invalidos?: number;
+  pendentes?: number;
+  processados?: number;
+  ok?: number;
+  naoEncontrados?: number;
+  erros?: number;
+  naoProcessados?: number;
+}
+
+export interface JobItemErroResponse {
+  codigo?: string | null;
+  mensagem?: string | null;
+}
+
+export interface JobItemResponse {
+  posicao?: number;
+  entrada?: string | null;
+  cnpj?: string | null;
+  situacao?: string | null;
+  creditos?: number;
+  processadoEm?: string | null;
+  erro?: JobItemErroResponse | null;
+  resultado?: unknown;
+}
+
+export interface JobItensResponse {
+  items?: JobItemResponse[] | null;
+  proximoCursor?: string | null;
+  temMais?: boolean;
+}
+
+export interface JobLinksResponse {
+  job?: string | null;
+  itens?: string | null;
+  resultado?: string | null;
+}
+
+export interface JobListResponse {
+  items?: JobResponse[] | null;
+  proximoCursor?: string | null;
+  temMais?: boolean;
+}
+
+export interface JobResponse {
+  id?: string;
+  tipo?: string | null;
+  estado?: string | null;
+  ambiente?: string | null;
+  referencia?: string | null;
+  itens?: JobContagensResponse | null;
+  creditosPorItem?: number;
+  custoEstimado?: number;
+  custoRealizado?: number;
+  permitirParcial?: boolean;
+  toleranceDays?: number | null;
+  motivoPausa?: string | null;
+  criadoEm?: string;
+  iniciadoEm?: string | null;
+  pausadoEm?: string | null;
+  concluidoEm?: string | null;
+  resultadoExpiraEm?: string | null;
+  resultadoExpirado?: boolean;
+  links?: JobLinksResponse | null;
+  versao?: number;
 }
 
 export interface LimitsInfo {

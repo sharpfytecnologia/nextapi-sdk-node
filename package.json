@@ -1,6 +1,6 @@
 {
   "name": "@sharpfy/nextapi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "SDK oficial da NextAPI (CNPJ, CEP, sócios, mercado) para Node.js, Deno, Bun e edge. Sem dependências.",
   "keywords": [
     "nextapi",
@@ -32,6 +32,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

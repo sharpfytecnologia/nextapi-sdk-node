@@ -1,6 +1,6 @@
 # NextAPI para Node.js e TypeScript (`@sharpfy/nextapi`)
 
-SDK oficial da [NextAPI](https://nextapi.com.br) para Node.js 22+: CNPJ (inclusive alfanumérico), Simples Nacional, inscrições estaduais, conformidade, sócios, CEP com busca geográfica, pesquisa de empresas, localidades, mercado e créditos. Sem dependências: usa o `fetch` nativo. Tipos inclusos, ESM e CommonJS.
+SDK oficial da [NextAPI](https://nextapi.com.br) para Node.js 22+: CNPJ (inclusive alfanumérico), Simples Nacional, inscrições estaduais, conformidade, sócios, CEP com busca geográfica, pesquisa de empresas, localidades, mercado, créditos, monitoramento e lotes assíncronos de até 10.000 CNPJs. Sem dependências: usa o `fetch` nativo. Tipos inclusos, ESM e CommonJS.
 
 ## Requisitos
 
@@ -99,7 +99,7 @@ const conformidade = await nextapi.cnpj.obterConformidade('11222333000181'); // 
 const alfanumerico = await nextapi.cnpj.consultar('12.ABC.345/01DE-35');
 ```
 
-### Lotes (até 100 CNPJs)
+### Lotes síncronos (até 100 CNPJs)
 
 ```ts
 const lote = await nextapi.cnpj.consultarLote(['11222333000181', '45997418000153']); // 1 crédito por CNPJ encontrado
@@ -180,34 +180,123 @@ for (;;) {
 }
 ```
 
+### Lotes assíncronos (até 10.000 CNPJs)
+
+Para listas grandes, o lote assíncrono responde na hora com um job e processa em segundo plano. Na base local
+(`criarLote`) são até 10.000 CNPJs, a 1 crédito por CNPJ encontrado; em tempo real (`criarLoteTempoReal`), até 500,
+ao preço da consulta em tempo real. Não encontrado, inválido e erro não custam. CNPJ inválido na lista vira item
+`invalido`, sem derrubar o job. Planos pagos; no sandbox, até 100 CNPJs e sem custo.
+
+```ts
+// Por lista. Com Idempotency-Key, repetir a criação devolve o mesmo job (e o SDK pode repeti-la sozinho numa falha).
+const job = await nextapi.cnpj.criarLote(todos, { referencia: 'pedido-42', gerarIdempotencyKey: true });
+
+// Por CSV de uma coluna (até 5 MB), em tempo real, aceitando dado local de até 7 dias.
+import { readFile } from 'node:fs/promises';
+const csv = await readFile('cnpjs.csv');
+const jobRt = await nextapi.cnpj.criarLoteTempoRealCsv(csv, { toleranceDays: 7, permitirParcial: true });
+
+// Espera o fim consultando o job, com intervalo crescente (o recomendado em produção é o webhook job.*).
+const fim = await nextapi.jobs.aguardar(job.id!, {
+  timeoutMs: 10 * 60_000,
+  aoAtualizar: (j) => console.log(j.estado, j.itens?.processados, '/', j.itens?.total),
+});
+console.log(fim.estado, `${fim.custoRealizado} créditos`); // concluido, concluido_parcial, falhou ou cancelado
+
+// Itens página a página, sem montar tudo em memória.
+for await (const item of nextapi.jobs.iterarItens(job.id!, { situacao: 'ok' })) {
+  console.log(item.cnpj, item.resultado);
+}
+
+// Ou o arquivo inteiro (jsonl ou csv), em streaming direto para o disco.
+import { createWriteStream } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+const arquivo = await nextapi.jobs.baixarResultado(job.id!, { formato: 'csv' });
+await pipeline(Readable.fromWeb(arquivo as import('node:stream/web').ReadableStream), createWriteStream('resultado.csv'));
+
+const recentes = await nextapi.jobs.listar({ estado: 'processando' });
+await nextapi.jobs.cancelar(job.id!); // o que já rodou continua cobrado e disponível
+```
+
+Estados do job: `recebido`, `processando`, `pausado_saldo` (o saldo acabou; retoma sozinho quando houver crédito, por
+até 7 dias), `pausado_bloqueio`, e os finais `concluido`, `concluido_parcial`, `falhou` e `cancelado`. O resultado fica
+disponível por 7 dias depois do fim; depois disso `iterarItens` e `baixarResultado` dão `NextApiNotFoundError` (410,
+código 1035) e `jobs.obter` continua trazendo o resumo.
+
+### Webhooks
+
+Configure um endereço no portal para receber os avisos do monitoramento e dos lotes (`job.concluido`,
+`job.concluido_parcial`, `job.pausado`, `job.falhou`, `job.cancelado`). Cada aviso vem assinado no cabeçalho
+`X-Nextapi-Signature`; confira antes de confiar no conteúdo, com o corpo **cru**, como chegou:
+
+```ts
+import { verificarAssinaturaWebhook } from '@sharpfy/nextapi';
+
+async function receberAviso(corpoCru: string, assinatura: string | undefined) {
+  const valido = await verificarAssinaturaWebhook(corpoCru, assinatura, process.env.NEXTAPI_WEBHOOK_SECRET!);
+  if (!valido) return 400;
+  const aviso = JSON.parse(corpoCru);
+  console.log(aviso.tipo); // ex.: job.concluido
+  return 200;
+}
+```
+
+A assinatura vale por 5 minutos (`toleranciaSegundos` muda isso). Na troca de segredo, a NextAPI assina com o novo e o
+anterior, e qualquer um serve. Os avisos podem chegar repetidos: deduplique pelo id do evento.
+
+## Limites de requisição
+
+Cada plano tem um limite de chamadas por minuto (janela móvel de 60 s); o sandbox tem também um teto diário. Toda
+resposta traz os cabeçalhos `X-RateLimit-*`, e o cliente guarda os da última resposta em `nextapi.rateLimit` (os
+erros trazem os seus em `err.rateLimit`):
+
+```ts
+await nextapi.creditos.consultar();
+const limite = nextapi.rateLimit;
+if (limite && limite.remaining === 0) await esperar(limite.reset * 1000); // segundos até abrir a próxima vaga
+console.log(limite?.limit, limite?.remaining, limite?.limitDay, limite?.remainingDay); // os dois últimos, só no sandbox
+```
+
+Num 429, o SDK espera o `Retry-After` e repete a leitura sozinho, desde que a espera caiba em 60 s. O limite diário do
+sandbox (código 1015) só volta à meia-noite de Brasília: esse não é repetido, e o erro sobe com o tempo de espera em
+`retryAfterMs`.
+
 ## Erros
 
 Toda falha vira uma exceção do SDK; a classe diz o que fazer, e o código detalha.
 
 | Classe | Quando | Status / código | O que fazer |
 |---|---|---|---|
-| `NextApiAuthenticationError` | Chave ausente, inválida ou revogada | 401 / 1002, 400 / 1001 | Confira a chave e o ambiente |
-| `NextApiInsufficientCreditsError` | Créditos do período acabaram, ou o saldo não cobre o mês dos CNPJs monitorados | 405 / 1004, 1006; 402 / 1024 | Aguarde a renovação ou compre créditos avulsos |
-| `NextApiPaidPlanRequiredError` | Recurso exige plano pago, ou passou de 10 CNPJs monitorados no plano gratuito | 405 / 1012, 1005; 402 / 1025 | Mude de plano |
-| `NextApiNotFoundError` | CNPJ, CEP ou município não existe | 404 / 1000 | Trate como resultado, não como falha |
-| `NextApiValidationError` | Entrada recusada pela API ou pelo SDK | 400 / 1007, ou status 0 | Corrija a entrada; não repita |
-| `NextApiRateLimitError` | Limite de requisições por minuto | 429 / 1003 | Já repetido sozinho; diminua o ritmo |
+| `NextApiAuthenticationError` | Chave ausente, inválida ou revogada; sandbox desligado | 401 / 1002, 400 / 1001, 1016 | Confira a chave e o ambiente |
+| `NextApiAccountSuspendedError` | Conta suspensa: assinatura em atraso, ou plano suspenso pelo suporte. Subclasse de `NextApiAuthenticationError` | 403 / 1026, 1027 | Regularize em `actionUrl` |
+| `NextApiInsufficientCreditsError` | Créditos acabaram, ou o saldo não cobre o mês dos CNPJs monitorados ou a estimativa do lote | 405 / 1004; 400 / 1006; 402 / 1024, 1031 | Compre créditos em `actionUrl`, ou use `permitirParcial` no lote |
+| `NextApiPaidPlanRequiredError` | Recurso exige plano pago, ou passou de 10 CNPJs monitorados no plano gratuito | 405 / 1012; 400 / 1005; 402 / 1025 | Mude de plano |
+| `NextApiNotFoundError` | CNPJ, CEP, município ou job não existe; resultado do job expirado | 404 / 1000; 410 / 1035 | Trate como resultado, não como falha |
+| `NextApiValidationError` | Entrada recusada pela API ou pelo SDK | 400 / 1007, 1028, 1033; 413 / 1029, 1030; ou status 0 | Corrija a entrada; não repita |
+| `NextApiConflictError` | Jobs demais em andamento, job já terminado, Idempotency-Key reutilizada com outro corpo | 409 / 1032, 1034, 1036 | Espere um job terminar ou use outra chave |
+| `NextApiRateLimitError` | Limite por minuto, ou o diário do sandbox | 429 / 1003, 1015 | O 1003 já foi repetido; diminua o ritmo. O 1015 volta à meia-noite |
 | `NextApiServerError` | Falha da API ou do provedor externo | 5xx / 1014, 9999 | 503 é repetido sozinho; persistindo, fale com o suporte |
 | `NextApiConnectionError` | Rede, tempo esgotado ou redirecionamento | status 0 | Verifique a conexão; GETs já foram repetidos |
+| `NextApiTimeoutError` | `jobs.aguardar` passou do tempo-limite (o job continua rodando) | status 0 | Aguarde mais ou use o webhook |
 
-Todas trazem o status HTTP, o código da API, a mensagem, o corpo da resposta e o **request id**. Ao falar com o
-suporte, mande o request id: ele localiza a requisição nos nossos logs.
+Todas trazem o status HTTP, o código da API (constantes em `ErrorCodes`), a mensagem, o corpo da resposta, o
+**request id**, os limites da resposta (`rateLimit`) e, quando o problema se resolve no portal (créditos, plano,
+pagamento em atraso), o link em `actionUrl`. Ao falar com o suporte, mande o request id: ele localiza a requisição
+nos nossos logs.
 
 ```ts
 import {
   NextApiError, NextApiNotFoundError, NextApiInsufficientCreditsError, NextApiRateLimitError,
+  NextApiAccountSuspendedError,
 } from '@sharpfy/nextapi';
 
 try {
   const empresa = await nextapi.cnpj.consultar(cnpj);
 } catch (err) {
   if (err instanceof NextApiNotFoundError) return null;
-  if (err instanceof NextApiInsufficientCreditsError) alertar(`sem créditos (${err.requestId})`);
+  if (err instanceof NextApiAccountSuspendedError) alertar(`conta suspensa: regularize em ${err.actionUrl}`);
+  else if (err instanceof NextApiInsufficientCreditsError) alertar(`sem créditos: ${err.actionUrl} (${err.requestId})`);
   else if (err instanceof NextApiRateLimitError) await esperar(err.retryAfterMs ?? 5_000);
   else if (err instanceof NextApiError) console.error(err.status, err.code, err.message, err.requestId);
   else throw err;
@@ -216,16 +305,19 @@ try {
 
 ## Comportamento
 
-**Novas tentativas.** Só requisições `GET` são repetidas, e só em falha transitória: `429`, `502`, `503`, `504` e
-erro de rede. O cliente respeita o `Retry-After` da resposta (até 60 s); sem ele, espera de 0,5 s a 8 s, com
-crescimento exponencial e variação aleatória. Os lotes (`POST`) **nunca** são repetidos sozinhos, porque consomem
-créditos: numa falha, decida você se repete. O padrão é 2 novas tentativas; `maxRetries: 0` desliga.
+**Novas tentativas.** Só leituras (`GET`) e a criação de lote assíncrono **com Idempotency-Key** são repetidas, e só
+em falha transitória: `429`, `502`, `503`, `504` e erro de rede. O cliente respeita o `Retry-After` da resposta, se
+couber em 60 s; acima disso (o limite diário do sandbox) o erro sobe na hora. Sem `Retry-After`, espera de 0,5 s a 8 s,
+com crescimento exponencial e variação aleatória. Os lotes síncronos, o monitoramento, o cancelamento de job e a
+criação de lote sem Idempotency-Key **nunca** são repetidos sozinhos, porque cobram ou mudam estado: numa falha,
+decida você se repete. O padrão é 2 novas tentativas; `maxRetries: 0` desliga.
 
-**Tempo limite.** `timeoutMs` por tentativa (padrão 30 s). Com novas tentativas, o tempo total pode passar disso.
+**Tempo limite.** `timeoutMs` por tentativa (padrão 30 s). Com novas tentativas, o tempo total pode passar disso. No
+`jobs.baixarResultado`, vale até a resposta começar: o arquivo pode levar mais tempo para chegar.
 
 **Validação local.** Entrada que a API recusaria com certeza nem sai do processo: vira
 `NextApiValidationError` (status 0) antes da requisição. É o caso de CNPJ com tamanho ou dígitos verificadores errados,
-lote vazio ou acima de 100, CEP sem 8 dígitos, raio menor ou igual a zero e latitude ou longitude fora da faixa.
+lote vazio ou acima de 100 (10.000 no assíncrono), id de job que não é UUID, CEP sem 8 dígitos, raio menor ou igual a zero e latitude ou longitude fora da faixa.
 CNPJ e CEP aceitam pontuação (`11.222.333/0001-81`, `01001-000`).
 
 **CNPJ alfanumérico.** O formato novo da Receita (IN RFB 2.229/2024, a partir de julho de 2026) é aceito em todos os
@@ -240,7 +332,8 @@ redirecionamento, para a chave nunca ir para outro host, e só aceita `https` no
 medirmos o uso de cada versão; não carregam dado do seu negócio. O `appInfo` passa por um filtro: só
 `A-Za-z0-9._/@+-`, até 64 caracteres.
 
-**Reuso.** Crie um cliente e reutilize: ele não guarda estado entre chamadas e pode ser usado em paralelo (`Promise.all`).
+**Reuso.** Crie um cliente e reutilize: ele pode ser usado em paralelo (`Promise.all`). O único estado guardado é o
+`rateLimit` da última resposta.
 
 ## Sandbox
 
@@ -257,7 +350,8 @@ gastar nada:
 | `99999996000158` | 405 / 1012, exige plano pago |
 | `99999997000100` | 401 / 1002, chave inválida |
 
-O sandbox tem limite próprio de requisições por minuto e por dia, e os dados vêm de um subconjunto real: um CNPJ ou
+O sandbox tem limite próprio de requisições por minuto e por dia (429 / 1015 quando o diário acaba, até a meia-noite de
+Brasília), e os dados vêm de um subconjunto real: um CNPJ ou
 CEP pode existir em produção e não no sandbox.
 
 ## Testes

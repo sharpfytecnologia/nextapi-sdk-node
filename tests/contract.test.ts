@@ -13,7 +13,11 @@ const contractFile = (name: string) => {
 };
 import {
   NextApiClient,
+  NextApiAccountSuspendedError,
   NextApiAuthenticationError,
+  NextApiConflictError,
+  NextApiTimeoutError,
+  verificarAssinaturaWebhook,
   NextApiConnectionError,
   NextApiInsufficientCreditsError,
   NextApiNotFoundError,
@@ -33,12 +37,19 @@ interface Case {
   body?: unknown;
   status?: number;
   response?: unknown;
+  requestHeaders?: Record<string, string>;
+  multipart?: { arquivo: string; fields?: Record<string, string> };
+  responseText?: string;
+  responseContentType?: string;
 }
 interface ErrorCase {
   status: number;
-  body: { code: number; message: string };
+  body: { code: number; message: string; actionUrl?: string };
   error: string;
   retryable?: boolean;
+  headers?: Record<string, string>;
+  actionUrl?: string;
+  retryAfterSeconds?: number;
 }
 // Compilado em dist-test/tests: sobe até sdks/ e entra em contract/.
 const contract = JSON.parse(readFileSync(contractFile('cases.json'), 'utf8')) as {
@@ -47,7 +58,24 @@ const contract = JSON.parse(readFileSync(contractFile('cases.json'), 'utf8')) as
   invalid: { call: string; args: unknown[]; reason: string }[];
   valid: { call: string; args: unknown[]; path: string }[];
   headers: { client: string; info: string; appInfo: { input: string; sanitized: string } };
+  rateLimit: {
+    headers: Record<string, string>;
+    expected: Record<string, number | null>;
+    productionHeaders: Record<string, string>;
+    productionExpected: Record<string, number | null>;
+  };
+  pagination: { call: string; args: unknown[]; pages: { query: Record<string, string>; response: unknown }[]; positions: number[] };
+  wait: { id: string; sequence: string[]; final: string[] };
+  webhooks: { body: string; secret: string; vectors: { id: string; header: string; now: number; tolerance?: number; valid: boolean }[] };
 };
+
+/** Argumentos do contrato: {"$repeat": x, "count": n} vira uma lista com n cópias de x. */
+function expand(args: unknown[]): unknown[] {
+  return args.map((a) => {
+    const r = a as { $repeat?: unknown; count?: number } | null;
+    return r && typeof r === 'object' && '$repeat' in r ? Array(Number(r.count)).fill(r.$repeat) : a;
+  });
+}
 
 interface Seen {
   url: URL;
@@ -93,12 +121,18 @@ function invoke(api: NextApiClient, call: string, args: unknown[]): Promise<unkn
   const [resource, method] = call.split('.');
   const target = (api as unknown as Record<string, AnyResource>)[resource];
   assert.ok(target && typeof target[method] === 'function', `SDK sem ${call}`);
-  return target[method](...args);
+  return target[method](...expand(args));
 }
 
 for (const c of contract.cases) {
   test(`contrato: ${c.id}`, async () => {
-    const { seen, fetchImpl } = fake(c.status === 204 ? () => new Response(null, { status: 204 }) : json(c.response));
+    const respond =
+      c.status === 204
+        ? () => new Response(null, { status: 204 })
+        : c.responseText !== undefined
+          ? () => new Response(c.responseText, { status: 200, headers: { 'content-type': c.responseContentType ?? 'text/plain' } })
+          : json(c.response, c.status ?? 200);
+    const { seen, fetchImpl } = fake(respond);
     const result = await invoke(client(fetchImpl), c.call ?? c.id, c.args);
     assert.equal(seen.length, 1);
     const { url, init } = seen[0];
@@ -112,13 +146,32 @@ for (const c of contract.cases) {
     assert.match(headers['X-NextApi-Client'], new RegExp(contract.headers.client));
     assert.match(headers['X-NextApi-Client-Info'], new RegExp(contract.headers.info));
     assert.equal(init.redirect, 'manual');
-    if (c.body !== undefined) {
+    for (const [name, value] of Object.entries(c.requestHeaders ?? {})) assert.equal(headers[name], value, name);
+    if (!c.requestHeaders?.['Idempotency-Key']) assert.equal(headers['Idempotency-Key'], undefined);
+    if (c.multipart) {
+      // O fetch serializa o FormData: o mesmo que iria pela rede.
+      const wire = new Response(init.body as FormData);
+      assert.match(wire.headers.get('content-type') ?? '', /^multipart\/form-data; boundary=/);
+      const text = await wire.text();
+      assert.match(text, /name="arquivo"; filename="[^"]+"/);
+      assert.ok(text.includes(c.multipart.arquivo), 'conteúdo do CSV');
+      for (const [name, value] of Object.entries(c.multipart.fields ?? {})) {
+        assert.ok(text.includes(`name="${name}"\r\n\r\n${value}\r\n`), `campo ${name}`);
+      }
+      for (const name of ['referencia', 'permitirParcial', 'toleranceDays']) {
+        if (!(name in (c.multipart.fields ?? {}))) assert.ok(!text.includes(`name="${name}"`), `campo ${name} a mais`);
+      }
+    } else if (c.body !== undefined) {
       assert.equal(headers['Content-Type'], 'application/json');
       assert.deepEqual(JSON.parse(String(init.body)), c.body);
     } else {
       assert.equal(init.body, undefined);
     }
-    assert.deepEqual(result, c.response);
+    if (c.responseText !== undefined) {
+      assert.equal(await new Response(result as ReadableStream).text(), c.responseText);
+    } else {
+      assert.deepEqual(result, c.response);
+    }
   });
 }
 
@@ -147,7 +200,9 @@ for (const v of contract.valid) {
 }
 
 const classes: Record<string, abstract new (...args: never[]) => Error> = {
+  accountSuspended: NextApiAccountSuspendedError,
   authentication: NextApiAuthenticationError,
+  conflict: NextApiConflictError,
   insufficientCredits: NextApiInsufficientCreditsError,
   paidPlanRequired: NextApiPaidPlanRequiredError,
   notFound: NextApiNotFoundError,
@@ -158,14 +213,19 @@ const classes: Record<string, abstract new (...args: never[]) => Error> = {
 
 for (const e of contract.errors) {
   test(`erro ${e.status}/${e.body.code} vira ${e.error}`, async () => {
-    const { seen, fetchImpl } = fake(json(e.body, e.status, { 'x-request-id': 'req-1', 'retry-after': '0' }));
+    const { seen, fetchImpl } = fake(json(e.body, e.status, e.headers ?? { 'x-request-id': 'req-1', 'retry-after': '0' }));
     const err = await invoke(client(fetchImpl), 'cnpj.consultar', ['11222333000181']).catch((x: unknown) => x);
     assert.ok(err instanceof classes[e.error], `${(err as Error)?.constructor?.name} não é ${e.error}`);
+    if (e.error === 'accountSuspended') assert.ok(err instanceof NextApiAuthenticationError, 'continua sendo de autenticação');
     const apiErr = err as InstanceType<typeof NextApiServerError>;
     assert.equal(apiErr.status, e.status);
     assert.equal(apiErr.code, e.body.code);
     assert.equal(apiErr.message, e.body.message);
     assert.equal(apiErr.requestId, 'req-1');
+    assert.equal(apiErr.actionUrl, e.actionUrl);
+    if (e.retryAfterSeconds !== undefined) {
+      assert.equal((err as NextApiRateLimitError).retryAfterMs, e.retryAfterSeconds * 1000);
+    }
     assert.equal(seen.length, e.retryable ? 3 : 1, 'tentativas');
   });
 }
@@ -181,6 +241,80 @@ test('retry: POST de lote nunca é repetido (consome créditos)', async () => {
   await assert.rejects(() => client(fetchImpl).cnpj.consultarLote(['11222333000181']), NextApiServerError);
   assert.equal(seen.length, 1);
 });
+
+test('retry: criação de lote com Idempotency-Key é repetida, com a mesma chave', async () => {
+  const job = { id: contract.wait.id, estado: 'recebido' };
+  const { seen, fetchImpl } = fake([json({ code: 1014, message: 'x' }, 503, { 'retry-after': '0' }), json(job, 202)]);
+  assert.deepEqual(await client(fetchImpl).cnpj.criarLote(['11222333000181'], { gerarIdempotencyKey: true }), job);
+  assert.equal(seen.length, 2);
+  const keys = seen.map((s) => (s.init.headers as Record<string, string>)['Idempotency-Key']);
+  assert.match(keys[0], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(keys[0], keys[1]);
+});
+
+test('retry: criação de lote sem Idempotency-Key nunca é repetida (cobra)', async () => {
+  const { seen, fetchImpl } = fake(json({ code: 1014, message: 'x' }, 503, { 'retry-after': '0' }));
+  await assert.rejects(() => client(fetchImpl).cnpj.criarLote(['11222333000181']), NextApiServerError);
+  assert.equal(seen.length, 1);
+});
+
+test('rate limit: cabeçalhos X-RateLimit-* da última resposta ficam no cliente e no erro', async () => {
+  const rl = contract.rateLimit;
+  const clean = (o: Record<string, number | null>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null));
+  const { fetchImpl } = fake([json({}, 200, rl.headers), json({}, 200, rl.productionHeaders), json({ code: 1000, message: 'x' }, 404, rl.headers)]);
+  const api = client(fetchImpl);
+  assert.equal(api.rateLimit, undefined);
+  await api.creditos.consultar();
+  assert.deepEqual(api.rateLimit, clean(rl.expected));
+  await api.creditos.consultar();
+  assert.deepEqual(api.rateLimit, clean(rl.productionExpected));
+  const err = (await api.creditos.consultar().catch((x: unknown) => x)) as NextApiNotFoundError;
+  assert.deepEqual(err.rateLimit, clean(rl.expected));
+  assert.deepEqual(api.rateLimit, clean(rl.expected));
+});
+
+test('paginação: iterarItens segue o cursor até o fim', async () => {
+  const pg = contract.pagination;
+  const { seen, fetchImpl } = fake(pg.pages.map((p) => json(p.response)));
+  const [resource, method] = pg.call.split('.');
+  const iterable = (client(fetchImpl) as unknown as Record<string, Record<string, (...a: unknown[]) => AsyncIterable<{ posicao: number }>>>)[
+    resource
+  ][method](...pg.args);
+  const positions: number[] = [];
+  for await (const item of iterable) positions.push(item.posicao);
+  assert.deepEqual(positions, pg.positions);
+  assert.equal(seen.length, pg.pages.length);
+  pg.pages.forEach((p, i) => assert.deepEqual(Object.fromEntries(seen[i].url.searchParams), p.query));
+});
+
+test('aguardar: consulta até um estado final, passando pelo pausado', async () => {
+  const w = contract.wait;
+  const { seen, fetchImpl } = fake(w.sequence.map((estado) => json({ id: w.id, estado })));
+  const estados: string[] = [];
+  const job = await client(fetchImpl).jobs.aguardar(w.id, { intervaloMs: 1, aoAtualizar: (j) => estados.push(j.estado!) });
+  assert.equal(job.estado, w.sequence.at(-1));
+  assert.ok(w.final.includes(job.estado!));
+  assert.deepEqual(estados, w.sequence);
+  assert.equal(seen.length, w.sequence.length);
+  assert.ok(seen.every((s) => s.url.pathname === `/v1/jobs/${w.id}`));
+});
+
+test('aguardar: tempo-limite vira NextApiTimeoutError', async () => {
+  const w = contract.wait;
+  const { fetchImpl } = fake(json({ id: w.id, estado: 'processando' }));
+  await assert.rejects(() => client(fetchImpl).jobs.aguardar(w.id, { intervaloMs: 1, timeoutMs: 50 }), NextApiTimeoutError);
+});
+
+for (const v of contract.webhooks.vectors) {
+  test(`webhook: assinatura ${v.id}`, async () => {
+    const opts = { agora: v.now, ...(v.tolerance !== undefined ? { toleranciaSegundos: v.tolerance } : {}) };
+    assert.equal(await verificarAssinaturaWebhook(contract.webhooks.body, v.header, contract.webhooks.secret, opts), v.valid);
+    assert.equal(
+      await verificarAssinaturaWebhook(new TextEncoder().encode(contract.webhooks.body), v.header, ['outro', contract.webhooks.secret], opts),
+      v.valid,
+    );
+  });
+}
 
 test('retry: falha de rede é repetida e depois vira NextApiConnectionError sem a chave na mensagem', async () => {
   let calls = 0;

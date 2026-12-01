@@ -13,4 +13,6 @@ export { CnaesResource, EstadosResource, MunicipiosResource } from './resources/
 export { MercadoResource } from './resources/mercado.js';
 export { CreditosResource } from './resources/creditos.js';
 export { MonitoramentosResource } from './resources/monitoramentos.js';
-export { normalizeCnpj, normalizeCep } from './utils.js';
+export { JobsResource, ESTADOS_FINAIS_JOB } from './resources/jobs.js';
+export { normalizeCnpj, normalizeCep, novaIdempotencyKey, type RateLimitInfo } from './utils.js';
+export { verificarAssinaturaWebhook, WEBHOOK_SIGNATURE_HEADER, type VerificarAssinaturaOptions } from './webhooks.js';
